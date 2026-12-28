@@ -1,0 +1,149 @@
+name: Verify Solid RAR LRU (Release-LTO)
+
+on:
+  push:
+    branches:
+      - ci-verify
+
+jobs:
+  verify:
+    runs-on: windows-2025-vs2026
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-archives
+      TARGET_SHA: 946962309edb0db600498f676d409a0ed6e010bb
+    steps:
+      - name: Checkout feat/solid-rar-lru
+        uses: actions/checkout@v4
+        with:
+          ref: 946962309edb0db600498f676d409a0ed6e010bb
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Setup Ninja
+        uses: seanmiddleditch/gha-setup-ninja@master
+
+      - name: Restore vcpkg Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            out/build/Release-LTO/vcpkg_installed
+            ${{ github.workspace }}/third_party/vcpkg/installed
+            ${{ github.workspace }}/vcpkg-archives
+          key: vcpkg-x64-${{ hashFiles('vcpkg.json', 'custom-ports/**', 'custom-triplet/**') }}
+          restore-keys: |
+            vcpkg-x64-
+
+      - name: Bootstrap vcpkg
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "${{ env.VCPKG_DEFAULT_BINARY_CACHE }}"
+          cd third_party/vcpkg
+          if (-not (Test-Path "vcpkg.exe")) {
+            ./bootstrap-vcpkg.bat
+          }
+
+      - name: Configure CMake (Release-LTO)
+        run: cmake --preset Release-LTO -DVCPKG_MANIFEST_INSTALL=ON
+
+      - name: Build QuickViewTests & Check ArchiveVFS.cpp under QuickView flags
+        run: |
+          cmake --build --preset Release-LTO --target QuickViewTests
+          cmake --build --preset Release-LTO --target CMakeFiles/QuickView.dir/QuickView/ArchiveVFS.cpp.obj
+
+      - name: Install WinRAR
+        shell: pwsh
+        run: |
+          choco install winrar -y --no-progress
+          if (-not (Test-Path "C:\Program Files\WinRAR\Rar.exe")) { Write-Error "Rar.exe missing"; exit 1 }
+
+      - name: Run R1, R2, and R3
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p verify_logs
+          {
+            echo "COMMIT=$(git rev-parse HEAD)"
+            echo "UNAME=$(uname -a)"
+            echo "CPU=$(wmic cpu get Name,NumberOfCores,NumberOfLogicalProcessors /format:list 2>/dev/null | tr -d '\r' | grep -v '^$' || true)"
+            echo "CLANG_CL=$(clang-cl --version | head -n 2)"
+          } | tee verify_logs/env.log
+
+          echo "=== R1: SolidRarRead.* ==="
+          out/build/Release-LTO/QuickViewTests.exe --gtest_filter=SolidRarRead.* | tee verify_logs/r1.log
+
+          echo "=== R2: SolidRarCache.* ==="
+          out/build/Release-LTO/QuickViewTests.exe --gtest_filter=SolidRarCache.* | tee verify_logs/r2.log
+
+          echo "=== Generating R3 64 x ~1 MiB BMP Solid RAR5 book ==="
+          mkdir -p perf_book/pages
+          python - << 'PY'
+          import os, struct
+
+          pages_dir = "perf_book/pages"
+          w, h = 592, 592 # 592*3 = 1776 (multiple of 4), 1776*592 + 54 = 1,051,446 bytes (~1.003 MiB)
+          row_stride = w * 3
+          pixel_bytes = row_stride * h
+          file_size = 54 + pixel_bytes
+          hdr = struct.pack('<2sIHHI', b'BM', file_size, 0, 0, 54)
+          dib = struct.pack('<IiiHHIIiiII', 40, w, h, 1, 24, 0, pixel_bytes, 2835, 2835, 0, 0)
+
+          # Prebuild repeatable structured strip (first 384 rows) + per-page pseudo-random texture (last 208 rows)
+          base_pattern = bytearray(row_stride * 384)
+          for y in range(384):
+              b_val = (y * 5) & 0xFF
+              g_val = ((y // 8) * 23) & 0xFF
+              row_off = y * row_stride
+              for x in range(w):
+                  off = row_off + x * 3
+                  base_pattern[off] = b_val
+                  base_pattern[off + 1] = g_val
+                  base_pattern[off + 2] = ((x // 4) * 9 + (y // 4) * 3) & 0xFF
+
+          names = []
+          for idx in range(64):
+              name = f"{idx:03d}.bmp"
+              names.append(name)
+              buf = bytearray(hdr + dib)
+              # Slightly page-shifted copy of structured strip
+              shift = (idx * 17) & 0xFF
+              top = bytearray(base_pattern)
+              for k in range(0, len(top), 97):
+                  top[k] = (top[k] ^ shift) & 0xFF
+              buf.extend(top)
+              # Deterministic pseudo-random bottom texture (208 rows)
+              s = (idx * 2654435761 + 0x12345678) & 0xFFFFFFFF
+              rand_part = bytearray(row_stride * (h - 384))
+              for off in range(0, len(rand_part), 4):
+                  s = (1664525 * s + 1013904223) & 0xFFFFFFFF
+                  rem = len(rand_part) - off
+                  chunk = s.to_bytes(4, 'little')
+                  rand_part[off:off+min(4, rem)] = chunk[:min(4, rem)]
+              buf.extend(rand_part)
+              with open(os.path.join(pages_dir, name), "wb") as f:
+                  f.write(buf)
+
+          with open(os.path.join(pages_dir, "pages.txt"), "w", encoding="ascii", newline="\n") as f:
+              for n in names:
+                  f.write(n + "\n")
+          print(f"Generated 64 BMPs, each {file_size} bytes")
+          PY
+
+          RAR="/c/Program Files/WinRAR/Rar.exe"
+          (cd perf_book/pages && "$RAR" a -ma5 -s -m3 -ds ../book.rar @pages.txt)
+          cp perf_book/book.rar perf_book/book.cbr
+          {
+            ls -la perf_book/book.rar perf_book/book.cbr
+            "$RAR" lt perf_book/book.rar | head -n 35
+            "$RAR" lt perf_book/book.rar | tail -n 35
+          } | tee verify_logs/rar_info.log
+
+          BOOK_WIN=$(cygpath -w "$(pwd)/perf_book/book.rar")
+          echo "QV_SOLID_BOOK=$BOOK_WIN"
+          QV_SOLID_BOOK="$BOOK_WIN" out/build/Release-LTO/QuickViewTests.exe --gtest_filter=SolidRarPerf.Backward | tee verify_logs/r3.log
+
+      - name: Upload Verification Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: solid-rar-verify-logs
+          path: verify_logs/
