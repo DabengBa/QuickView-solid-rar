@@ -1,0 +1,85 @@
+name: Generate Solid RAR Fixtures
+
+on:
+  push:
+    branches:
+      - ci-fixtures
+
+jobs:
+  gen:
+    runs-on: windows-latest
+    steps:
+      - name: Install WinRAR
+        shell: pwsh
+        run: |
+          choco install winrar -y --no-progress
+          $rar = "C:\Program Files\WinRAR\Rar.exe"
+          if (-not (Test-Path $rar)) { Write-Error "Rar.exe not found"; exit 1 }
+          & $rar | Select-Object -First 3
+
+      - name: Generate deterministic BMP fixtures and archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - << 'PY'
+          import os, struct, zipfile
+
+          out_dir = "fixtures_out"
+          exp_dir = os.path.join(out_dir, "expected")
+          os.makedirs(exp_dir, exist_ok=True)
+
+          w, h = 32, 32
+          row_stride = w * 3
+          pixel_bytes = row_stride * h
+          file_size = 54 + pixel_bytes
+
+          def make_bmp(page_idx):
+              hdr = struct.pack('<2sIHHI', b'BM', file_size, 0, 0, 54)
+              dib = struct.pack('<IiiHHIIiiII', 40, w, h, 1, 24, 0, pixel_bytes, 2835, 2835, 0, 0)
+              pixels = bytearray(pixel_bytes)
+              seed = (page_idx * 2654435761 + 0x9E3779B9) & 0xFFFFFFFF
+              for y in range(h):
+                  base_r = (y * 7 + page_idx * 11) & 0xFF
+                  base_g = ((y // 4) * 32 + (page_idx * 5)) & 0xFF
+                  for x in range(w):
+                      off = (y * w + x) * 3
+                      if x < 24:
+                          pixels[off]     = (base_r + (x // 4) * 16) & 0xFF
+                          pixels[off + 1] = base_g
+                          pixels[off + 2] = ((x + y) * 3 + page_idx) & 0xFF
+                      else:
+                          seed = (1664525 * seed + 1013904223) & 0xFFFFFFFF
+                          pixels[off]     = (seed >> 16) & 0xFF
+                          pixels[off + 1] = (seed >> 8) & 0xFF
+                          pixels[off + 2] = (seed ^ page_idx) & 0xFF
+              return hdr + dib + bytes(pixels)
+
+          names = []
+          for i in range(20):
+              name = f"{i:03d}.bmp"
+              names.append(name)
+              with open(os.path.join(exp_dir, name), "wb") as f:
+                  f.write(make_bmp(i))
+
+          with open(os.path.join(exp_dir, "pages.txt"), "w", encoding="ascii", newline="\n") as f:
+              for n in names:
+                  f.write(n + "\n")
+
+          with zipfile.ZipFile(os.path.join(out_dir, "zip_pages.cbz"), "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for n in names:
+                  zf.write(os.path.join(exp_dir, n), arcname=n)
+          PY
+
+          RAR="/c/Program Files/WinRAR/Rar.exe"
+          (cd fixtures_out/expected && "$RAR" a -ma5 -s -m3 -ds ../solid_pages.cbr @pages.txt && "$RAR" a -ma5 -s- -m3 -ds ../non_solid_pages.cbr @pages.txt && rm -f pages.txt)
+          echo "=== solid_pages.cbr ==="
+          "$RAR" lt fixtures_out/solid_pages.cbr | head -n 45
+          echo "=== non_solid_pages.cbr ==="
+          "$RAR" lt fixtures_out/non_solid_pages.cbr | head -n 45
+          ls -la fixtures_out fixtures_out/expected
+
+      - name: Upload fixtures
+        uses: actions/upload-artifact@v4
+        with:
+          name: solid-rar-fixtures
+          path: fixtures_out/
