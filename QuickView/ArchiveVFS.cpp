@@ -3,6 +3,8 @@
 #include "StringUtils.h"
 #include "SupportedExtensions.h"
 #include "QuickViewETW.h"
+#include <cstring>
+#include <new>
 #include "../third_party/unrar-mini/rar.hpp"
 
 static constexpr const char* CURRENT_MODULE = "ArchiveVFS";
@@ -445,6 +447,102 @@ namespace QuickView {
         }
     }
 
+    void RarArchive::SolidState::EvictOldestSlot() noexcept {
+        size_t victimIdx = kMaxCachedEntries;
+        uint64_t oldestSeq = UINT64_MAX;
+        for (size_t i = 0; i < kMaxCachedEntries; ++i) {
+            if (cacheSlots[i].occupied && cacheSlots[i].lruSeq < oldestSeq) {
+                oldestSeq = cacheSlots[i].lruSeq;
+                victimIdx = i;
+            }
+        }
+        if (victimIdx == kMaxCachedEntries) return;
+        CacheSlot& victim = cacheSlots[victimIdx];
+        cacheTotalBytes = (cacheTotalBytes >= victim.size) ? (cacheTotalBytes - victim.size) : 0;
+        victim.occupied = false;
+        victim.entryIndex = 0;
+        victim.lruSeq = 0;
+        victim.size = 0;
+        victim.bytes.reset();
+    }
+
+    size_t RarArchive::SolidState::LookupCache(size_t entryIndex, uint8_t* externalBuffer, size_t bufferSize) noexcept {
+        if (!externalBuffer) return 0;
+        for (size_t i = 0; i < kMaxCachedEntries; ++i) {
+            CacheSlot& slot = cacheSlots[i];
+            if (!slot.occupied || slot.entryIndex != entryIndex) continue;
+            if (!slot.bytes || slot.size == 0 || slot.size > bufferSize) return 0;
+            ::std::memcpy(externalBuffer, slot.bytes.get(), slot.size);
+            slot.lruSeq = ++cacheLruCounter;
+            return slot.size;
+        }
+        return 0;
+    }
+
+    bool RarArchive::SolidState::StoreCache(size_t entryIndex, const uint8_t* data, size_t size) noexcept {
+        if (!data || size == 0 || size > kMaxCachedBytes) return false;
+
+        // Allocate and copy before mutating any cache state (strong OOM/exception safety).
+        ::std::unique_ptr<uint8_t[]> owned(new (::std::nothrow) uint8_t[size]);
+        if (!owned) return false;
+        ::std::memcpy(owned.get(), data, size);
+
+        size_t existingIdx = kMaxCachedEntries;
+        size_t emptyIdx = kMaxCachedEntries;
+        for (size_t i = 0; i < kMaxCachedEntries; ++i) {
+            if (cacheSlots[i].occupied) {
+                if (cacheSlots[i].entryIndex == entryIndex) {
+                    existingIdx = i;
+                    break;
+                }
+            } else if (emptyIdx == kMaxCachedEntries) {
+                emptyIdx = i;
+            }
+        }
+
+        if (existingIdx != kMaxCachedEntries) {
+            CacheSlot& slot = cacheSlots[existingIdx];
+            cacheTotalBytes = (cacheTotalBytes >= slot.size) ? (cacheTotalBytes - slot.size) : 0;
+            slot.occupied = false;
+            slot.entryIndex = 0;
+            slot.lruSeq = 0;
+            slot.size = 0;
+            slot.bytes.reset();
+            emptyIdx = existingIdx;
+        }
+
+        if (emptyIdx == kMaxCachedEntries) {
+            EvictOldestSlot();
+        }
+        while (cacheTotalBytes + size > kMaxCachedBytes) {
+            const size_t prevBytes = cacheTotalBytes;
+            EvictOldestSlot();
+            if (cacheTotalBytes == prevBytes) break;
+        }
+
+        if (emptyIdx == kMaxCachedEntries || cacheSlots[emptyIdx].occupied) {
+            emptyIdx = kMaxCachedEntries;
+            for (size_t i = 0; i < kMaxCachedEntries; ++i) {
+                if (!cacheSlots[i].occupied) {
+                    emptyIdx = i;
+                    break;
+                }
+            }
+        }
+        if (emptyIdx == kMaxCachedEntries || cacheTotalBytes + size > kMaxCachedBytes) {
+            return false;
+        }
+
+        CacheSlot& dst = cacheSlots[emptyIdx];
+        dst.occupied = true;
+        dst.entryIndex = entryIndex;
+        dst.lruSeq = ++cacheLruCounter;
+        dst.size = size;
+        dst.bytes = ::std::move(owned);
+        cacheTotalBytes += size;
+        return true;
+    }
+
     RarArchive::RarArchive(const std::wstring& path) : m_mappedFile(path) {
         if (m_mappedFile.IsValid()) {
             m_valid = ParseArchive();
@@ -580,19 +678,34 @@ namespace QuickView {
         }
 
         // --- Solid Archive Logic (Stateful & Single-Context) ---
+        const ArchiveEntry& targetEntry = m_entries[index];
+        if (targetEntry.uncompSize == 0 || bufferSize < targetEntry.uncompSize) {
+            return 0;
+        }
+
         if (!m_solidState) {
             m_solidState = ::std::make_unique<SolidState>();
             m_solidState->Reset(m_mappedFile.data(), m_mappedFile.size());
         }
 
         SolidState& ss = *m_solidState;
+        ss.lastAccessed = now;
 
-        // 2. Check for backward jump
-        if (index < ss.currentIndex + 1) {
-            ss.Reset(m_mappedFile.data(), m_mappedFile.size());
+        // 1. Lookup raw-byte LRU cache before any backward Reset
+        if (const size_t cachedWritten = ss.LookupCache(index, externalBuffer, bufferSize); cachedWritten > 0) {
+            QV_LOG("ExtractEntry_End", TraceLoggingUInt64(index, "Index"), TraceLoggingBoolean(true, "Success"),
+                TraceLoggingUInt64(cachedWritten, "Written"), TraceLoggingUInt64(targetEntry.uncompSize, "ExpectedSize"));
+            return cachedWritten;
         }
 
-        ss.lastAccessed = now;
+        // 2. Check for backward jump
+        if (index < ss.currentIndex + 1 || !ss.unpack) {
+            ss.Reset(m_mappedFile.data(), m_mappedFile.size());
+        }
+        if (!ss.arc || !ss.dataIO || !ss.unpack) {
+            return 0;
+        }
+
         ::Archive& arc = *ss.arc;
         ::ComprDataIO& dataIO = *ss.dataIO;
         ::Unpack& unpack = *ss.unpack;
@@ -629,13 +742,23 @@ namespace QuickView {
 
             if (type == HEAD_FILE && !arc.FileHead.Dir && arc.FileHead.UnpSize > 0) {
                 if (nextToRead == index) {
+                    const uint64_t headerUnpSize = static_cast<uint64_t>(arc.FileHead.UnpSize);
+                    if (headerUnpSize != static_cast<uint64_t>(targetEntry.uncompSize) ||
+                        headerUnpSize > bufferSize) {
+                        ss.Reset(m_mappedFile.data(), m_mappedFile.size());
+                        return 0;
+                    }
+
                     // Extract goal
                     dataIO.SetMemoryDest(externalBuffer, bufferSize);
                     dataIO.SetMemoryPos((size_t)arc.Tell());
                     dataIO.SetPackedSizeToRead(m_mappedFile.size()); // [v6.0.8.2] No hard limit to allow look-ahead
 
                     if (arc.FileHead.Method == 0) {
-                        dataIO.UnpWrite(const_cast<uint8_t*>(m_mappedFile.data()) + arc.Tell(), arc.FileHead.UnpSize);
+                        const size_t dataPos = static_cast<size_t>(arc.Tell());
+                        if (dataPos <= m_mappedFile.size() && headerUnpSize <= m_mappedFile.size() - dataPos) {
+                            dataIO.UnpWrite(const_cast<uint8_t*>(m_mappedFile.data()) + dataPos, static_cast<size_t>(headerUnpSize));
+                        }
                     } else {
                         unpack.Init(arc.FileHead.WinSize, arc.FileHead.Solid);
                         unpack.SetDestSize(arc.FileHead.UnpSize);
@@ -644,6 +767,13 @@ namespace QuickView {
                     ss.currentIndex = index;
                     arc.SeekToNext(); 
                     size_t written = (size_t)dataIO.GetWrittenSize();
+                    const bool exactMatch =
+                        written > 0 &&
+                        static_cast<uint64_t>(written) == headerUnpSize &&
+                        written == static_cast<size_t>(targetEntry.uncompSize);
+                    if (exactMatch) {
+                        ss.StoreCache(index, externalBuffer, written);
+                    }
                     QV_LOG("ExtractEntry_End", TraceLoggingUInt64(index, "Index"), TraceLoggingBoolean(written > 0, "Success"), TraceLoggingUInt64(written, "Written"),
                         TraceLoggingInt64(arc.FileHead.UnpSize, "ExpectedSize"));
                     return written;

@@ -1062,6 +1062,7 @@ add_executable(QuickViewTests
     tests/GestureWheelTests.cpp
     tests/OcrTests.cpp
     tests/FilmstripPolicyTests.cpp
+    tests/SolidRarTests.cpp
     QuickView/ViewPanController.cpp
     QuickView/GestureWheelController.cpp
     QuickView/TileManager.cpp
@@ -1165,7 +1166,7 @@ target_link_libraries(QuickViewTests PRIVATE
     ${QV_WEBVIEW2_LIB}
 )
 target_include_directories(QuickViewTests PRIVATE QuickView plugins/ocr/ocr_ppocr_ncnn third_party/yyjson third_party/unrar-mini third_party/webview2)
-target_compile_definitions(QuickViewTests PRIVATE UNICODE _UNICODE)
+target_compile_definitions(QuickViewTests PRIVATE UNICODE _UNICODE QV_TEST_SOURCE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\")
 add_test(NAME QuickViewTests COMMAND QuickViewTests)
 
 add_executable(QuickViewAnimationTests

@@ -2,6 +2,7 @@
 #include "pch.h"
 #include <string>
 #include <string_view>
+#include <array>
 #include <vector>
 #include <memory>
 #include <mutex>
@@ -107,16 +108,36 @@ namespace QuickView {
         void PurgeState() const override;
 
     private:
+        friend struct SolidRarTestAccess;
+
         struct SolidState {
+            static constexpr size_t kMaxCachedEntries = 16;
+            static constexpr size_t kMaxCachedBytes = 24u * 1024u * 1024u;
+
+            struct CacheSlot {
+                bool occupied = false;
+                size_t entryIndex = 0;
+                uint64_t lruSeq = 0;
+                size_t size = 0;
+                ::std::unique_ptr<uint8_t[]> bytes;
+            };
+
             ::Archive* arc = nullptr;
             ::ComprDataIO* dataIO = nullptr;
             ::Unpack* unpack = nullptr;
             size_t currentIndex = (size_t)-1;
             std::chrono::steady_clock::time_point lastAccessed;
 
+            ::std::array<CacheSlot, kMaxCachedEntries> cacheSlots{};
+            uint64_t cacheLruCounter = 0;
+            size_t cacheTotalBytes = 0;
+
             SolidState();
             ~SolidState();
             void Reset(const uint8_t* data, size_t size);
+            size_t LookupCache(size_t entryIndex, uint8_t* externalBuffer, size_t bufferSize) noexcept;
+            bool StoreCache(size_t entryIndex, const uint8_t* data, size_t size) noexcept;
+            void EvictOldestSlot() noexcept;
         };
 
         bool ParseArchive();
